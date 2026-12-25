@@ -1,0 +1,101 @@
+# 放到你 fork 的 .github/workflows/build-windows.yml
+# 用途：只跑 Windows，绕开官方矩阵里已失效的 macos-14 runner
+# 产出两个 artifact：
+#   1) WeKnora-lite_windows_amd64.zip  —— 单 exe（命令行版，有注册/API Key，能接 Dify）
+#   2) WeKnora-desktop_windows_amd64.zip —— 桌面版 setup.exe（可能为空，失败不阻断）
+name: Build WeKnora Lite (Windows)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  GO_VERSION: "1.26"
+  NODE_VERSION: "22"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      CGO_ENABLED: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Check toolchain
+        run: |
+          go version
+          node -v
+          gcc --version | head -1 || { echo "::error::没有 gcc，CGO 编不了 sqlite"; exit 1; }
+
+      - name: Build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build Lite exe
+        run: |
+          set -euo pipefail
+          OUT="WeKnora-lite_windows_amd64"
+          rm -rf "$OUT"
+          mkdir -p "$OUT/web" "$OUT/migrations/sqlite"
+          cp -r frontend/dist/. "$OUT/web/"
+          export EDITION=lite
+          export CGO_CFLAGS="-Wno-deprecated-declarations"
+          go build -tags "sqlite_fts5" -o "$OUT/WeKnora-lite.exe" ./cmd/server
+          [ -f .env.lite.example ] && cp .env.lite.example "$OUT/" || true
+          [ -d config ] && cp -r config "$OUT/config" || true
+          [ -d migrations/sqlite ] && cp -r migrations/sqlite/. "$OUT/migrations/sqlite/" || true
+          ls -lh "$OUT"
+
+      - name: Build desktop installer (optional)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          go install github.com/wailsapp/wails/v2/cmd/wails@latest
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          choco install nsis -y --no-progress || true
+          export PATH="/c/Program Files (x86)/NSIS:$PATH"
+          makensis -VERSION || true
+          export EDITION=lite
+          cd cmd/desktop
+          wails build -clean -tags "sqlite_fts5" -platform windows/amd64 -nsis -o "WeKnora Lite"
+          mkdir -p ../../WeKnora-desktop_windows_amd64
+          cp -v build/bin/*installer*.exe ../../WeKnora-desktop_windows_amd64/ 2>/dev/null || \
+          cp -v build/bin/*.exe ../../WeKnora-desktop_windows_amd64/ 2>/dev/null || true
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          7z a -tzip WeKnora-lite_windows_amd64.zip ./WeKnora-lite_windows_amd64 > /dev/null
+          if [ -d WeKnora-desktop_windows_amd64 ]; then
+            7z a -tzip WeKnora-desktop_windows_amd64.zip ./WeKnora-desktop_windows_amd64 > /dev/null || true
+          fi
+          ls -lh *.zip
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: weknora-windows
+          path: |
+            WeKnora-lite_windows_amd64.zip
+            WeKnora-desktop_windows_amd64.zip
+          if-no-files-found: warn
+          retention-days: 7
+#（注：内容由AI生成）
