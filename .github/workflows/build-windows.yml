@@ -49,6 +49,27 @@ jobs:
           npm ci
           npm run build
 
+      - name: Provide sqlite3 headers for CGO
+        run: |
+          set -euo pipefail
+          mkdir -p third_party/sqlite
+          # sqlite-vec 的 CGO 绑定 #include <sqlite3.h>，Windows runner 不带该头文件
+          REL=$(curl -sL https://www.sqlite.org/download.html | grep -oE '[0-9]{4}/sqlite-amalgamation-[0-9]+\.zip' | head -1)
+          echo "amalgamation: $REL"
+          if [ -n "$REL" ]; then
+            curl -sL "https://www.sqlite.org/$REL" -o sq.zip
+            7z x -y sq.zip -o_sq > /dev/null
+            cp _sq/sqlite-amalgamation-*/sqlite3.h _sq/sqlite-amalgamation-*/sqlite3ext.h third_party/sqlite/
+          fi
+          if [ ! -f third_party/sqlite/sqlite3.h ]; then
+            echo "::warning::下载失败，回退 MSYS2 pacman"
+            /c/msys64/usr/bin/pacman -S --noconfirm --needed mingw-w64-x86_64-sqlite3 || true
+            cp /c/msys64/mingw64/include/sqlite3.h third_party/sqlite/ || true
+            cp /c/msys64/mingw64/include/sqlite3ext.h third_party/sqlite/ || true
+          fi
+          test -f third_party/sqlite/sqlite3.h || { echo "::error::仍缺 sqlite3.h"; exit 1; }
+          ls -l third_party/sqlite
+
       - name: Build Lite exe
         run: |
           set -euo pipefail
@@ -57,7 +78,8 @@ jobs:
           mkdir -p "$OUT/web" "$OUT/migrations/sqlite"
           cp -r frontend/dist/. "$OUT/web/"
           export EDITION=lite
-          export CGO_CFLAGS="-Wno-deprecated-declarations"
+          # 用绝对 Windows 路径，cgo 编译依赖包时 cwd 不在仓库根，相对路径会失效
+          export CGO_CFLAGS="-I$(cygpath -m "$PWD/third_party/sqlite") -Wno-deprecated-declarations"
           go build -tags "sqlite_fts5" -o "$OUT/WeKnora-lite.exe" ./cmd/server
           [ -f .env.lite.example ] && cp .env.lite.example "$OUT/" || true
           [ -d config ] && cp -r config "$OUT/config" || true
@@ -98,4 +120,3 @@ jobs:
             WeKnora-desktop_windows_amd64.zip
           if-no-files-found: warn
           retention-days: 7
-#（注：内容由AI生成）
