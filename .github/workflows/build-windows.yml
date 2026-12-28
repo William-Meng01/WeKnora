@@ -1,22 +1,23 @@
-# 放到你 fork 的 .github/workflows/build-windows.yml
-# 用途：只跑 Windows，绕开官方矩阵里已失效的 macos-14 runner
-# 产出两个 artifact：
-#   1) WeKnora-lite_windows_amd64.zip  —— 单 exe（命令行版，有注册/API Key，能接 Dify）
-#   2) WeKnora-desktop_windows_amd64.zip —— 桌面版 setup.exe（可能为空，失败不阻断）
-name: Build WeKnora Lite (Windows)
+# 放到 fork 的 .github/workflows/build-windows-desktop.yml
+# 目标：Windows 桌面版（Wails 图形界面）绿色包，不依赖 NSIS
+# 关键点：
+#   1) 官方仓库只带 macOS 打包脚本与 build/darwin 资源，Windows 从未构建过 → 这里只出裸 exe，不打 setup.exe
+#   2) gojieba 字典在编译期被固化到构建机绝对路径 → 必须随包携带，并由启动脚本设 JIEBA_DICT_DIR
+#   3) 桌面版通过原生桥接自动登录，适合本机单人使用；不能当 Dify 后端
+name: Build WeKnora Desktop (Windows portable)
 
 on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   GO_VERSION: "1.26"
   NODE_VERSION: "22"
 
 jobs:
-  windows:
+  desktop:
     runs-on: windows-latest
     defaults:
       run:
@@ -41,82 +42,91 @@ jobs:
         run: |
           go version
           node -v
-          gcc --version | head -1 || { echo "::error::没有 gcc，CGO 编不了 sqlite"; exit 1; }
+          gcc --version | head -1 || { echo "::error::no gcc for CGO"; exit 1; }
 
-      - name: Build frontend
+      - name: Install frontend deps
         working-directory: frontend
-        run: |
-          npm ci
-          npm run build
+        run: npm ci
 
       - name: Provide sqlite3 headers for CGO
         run: |
           set -euo pipefail
           mkdir -p third_party/sqlite
-          # sqlite-vec 的 CGO 绑定 #include <sqlite3.h>，Windows runner 不带该头文件
           REL=$(curl -sL https://www.sqlite.org/download.html | grep -oE '[0-9]{4}/sqlite-amalgamation-[0-9]+\.zip' | head -1)
           echo "amalgamation: $REL"
           if [ -n "$REL" ]; then
             curl -sL "https://www.sqlite.org/$REL" -o sq.zip
             7z x -y sq.zip -o_sq > /dev/null
-            cp _sq/sqlite-amalgamation-*/sqlite3.h _sq/sqlite-amalgamation-*/sqlite3ext.h third_party/sqlite/
+            cp _sq/sqlite-amalgamation-*/sqlite3.h third_party/sqlite/
+            cp _sq/sqlite-amalgamation-*/sqlite3ext.h third_party/sqlite/
           fi
-          if [ ! -f third_party/sqlite/sqlite3.h ]; then
-            echo "::warning::下载失败，回退 MSYS2 pacman"
+          test -f third_party/sqlite/sqlite3.h || {
             /c/msys64/usr/bin/pacman -S --noconfirm --needed mingw-w64-x86_64-sqlite3 || true
             cp /c/msys64/mingw64/include/sqlite3.h third_party/sqlite/ || true
             cp /c/msys64/mingw64/include/sqlite3ext.h third_party/sqlite/ || true
-          fi
-          test -f third_party/sqlite/sqlite3.h || { echo "::error::仍缺 sqlite3.h"; exit 1; }
-          ls -l third_party/sqlite
+          }
+          test -f third_party/sqlite/sqlite3.h || { echo "::error::sqlite3.h still missing"; exit 1; }
 
-      - name: Build Lite exe
+      - name: Resolve gojieba dict dir
+        id: jieba
         run: |
           set -euo pipefail
-          OUT="WeKnora-lite_windows_amd64"
-          rm -rf "$OUT"
-          mkdir -p "$OUT/web" "$OUT/migrations/sqlite"
-          cp -r frontend/dist/. "$OUT/web/"
-          export EDITION=lite
-          # 用绝对 Windows 路径，cgo 编译依赖包时 cwd 不在仓库根，相对路径会失效
-          export CGO_CFLAGS="-I$(cygpath -m "$PWD/third_party/sqlite") -Wno-deprecated-declarations"
-          go build -tags "sqlite_fts5" -o "$OUT/WeKnora-lite.exe" ./cmd/server
-          [ -f .env.lite.example ] && cp .env.lite.example "$OUT/" || true
-          [ -d config ] && cp -r config "$OUT/config" || true
-          [ -d migrations/sqlite ] && cp -r migrations/sqlite/. "$OUT/migrations/sqlite/" || true
-          ls -lh "$OUT"
+          go mod download github.com/yanyiwu/gojieba
+          D=$(go list -m -f '{{.Dir}}' github.com/yanyiwu/gojieba)
+          test -f "$D/deps/cppjieba/dict/jieba.dict.utf8"
+          echo "dir=$D/deps/cppjieba/dict" >> "$GITHUB_OUTPUT"
 
-      - name: Build desktop installer (optional)
-        continue-on-error: true
+      - name: Install Wails CLI
         run: |
-          set -euo pipefail
           go install github.com/wailsapp/wails/v2/cmd/wails@latest
           export PATH="$(go env GOPATH)/bin:$PATH"
-          choco install nsis -y --no-progress || true
-          export PATH="/c/Program Files (x86)/NSIS:$PATH"
-          makensis -VERSION || true
+          wails version
+
+      - name: Build desktop exe
+        run: |
+          set -euo pipefail
+          export PATH="$(go env GOPATH)/bin:$PATH"
           export EDITION=lite
+          export CGO_CFLAGS="-I$(cygpath -m "$PWD/third_party/sqlite") -Wno-deprecated-declarations"
           cd cmd/desktop
-          wails build -clean -tags "sqlite_fts5" -platform windows/amd64 -nsis -o "WeKnora Lite"
-          mkdir -p ../../WeKnora-desktop_windows_amd64
-          cp -v build/bin/*installer*.exe ../../WeKnora-desktop_windows_amd64/ 2>/dev/null || \
-          cp -v build/bin/*.exe ../../WeKnora-desktop_windows_amd64/ 2>/dev/null || true
+          wails build -clean -tags "sqlite_fts5" -platform windows/amd64 -o "WeKnora Lite"
+          ls -lh build/bin
+
+      - name: Assemble portable package
+        run: |
+          set -euo pipefail
+          OUT="WeKnora-Desktop-Portable_windows_amd64"
+          rm -rf "$OUT"; mkdir -p "$OUT/dict"
+          cp "cmd/desktop/build/bin/WeKnora Lite.exe" "$OUT/" || cp cmd/desktop/build/bin/*.exe "$OUT/"
+          cp "${{ steps.jieba.outputs.dir }}"/*.utf8 "$OUT/dict/"
+          cat > "$OUT/run-desktop.bat" <<'BAT'
+          @echo off
+          rem WeKnora Desktop launcher - sets jieba dict dir then starts the app
+          cd /d "%~dp0"
+          set "JIEBA_DICT_DIR=%~dp0dict"
+          start "" "WeKnora Lite.exe"
+          BAT
+          cat > "$OUT/README.txt" <<'TXT'
+          WeKnora Desktop (portable, unofficial Windows build)
+
+          1. Keep this folder intact: WeKnora Lite.exe and dict\ must stay together.
+          2. Double-click run-desktop.bat. Do NOT move the exe out of the folder.
+          3. Data location: %APPDATA%\WeKnora Lite\data  (backup = copy that folder)
+          4. First launch auto-creates a local account. No registration needed.
+          5. This build is meant for single-user local use. It cannot serve as a
+             Dify external knowledge base backend (auto-login refuses anonymous HTTP).
+          TXT
+          ls -lh "$OUT"
 
       - name: Package
         run: |
           set -euo pipefail
-          7z a -tzip WeKnora-lite_windows_amd64.zip ./WeKnora-lite_windows_amd64 > /dev/null
-          if [ -d WeKnora-desktop_windows_amd64 ]; then
-            7z a -tzip WeKnora-desktop_windows_amd64.zip ./WeKnora-desktop_windows_amd64 > /dev/null || true
-          fi
+          7z a -tzip WeKnora-Desktop-Portable_windows_amd64.zip ./WeKnora-Desktop-Portable_windows_amd64 > /dev/null
           ls -lh *.zip
 
-      - name: Upload artifacts
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: weknora-windows
-          path: |
-            WeKnora-lite_windows_amd64.zip
-            WeKnora-desktop_windows_amd64.zip
-          if-no-files-found: warn
-          retention-days: 7
+          name: weknora-desktop-windows
+          path: WeKnora-Desktop-Portable_windows_amd64.zip
+          retention-days: 14
